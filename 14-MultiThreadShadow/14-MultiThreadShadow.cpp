@@ -277,9 +277,13 @@ int                             g_iWndHeight = 768;
 int                             g_iDepthWidth = 2048;
 int                             g_iDepthHeight = 2048;
 
+// 光源正交投影的覆盖范围（以光源视空间原点为中心，单位为世界空间长度）
+const FLOAT                     g_fShadowOrthoExtent = 12.0f;
+
 D3D12_VIEWPORT					g_stViewPort = { 0.0f, 0.0f, static_cast<float>( g_iWndWidth ), static_cast<float>( g_iWndHeight ) , D3D12_MIN_DEPTH, D3D12_MAX_DEPTH };
 D3D12_VIEWPORT					g_stDepthViewPort = { 0.0f, 0.0f, static_cast<float>(g_iDepthWidth), static_cast<float>(g_iDepthHeight) , D3D12_MIN_DEPTH, D3D12_MAX_DEPTH };
 D3D12_RECT						g_stScissorRect = { 0, 0, static_cast<LONG>( g_iWndWidth ), static_cast<LONG>( g_iWndHeight ) };
+D3D12_RECT						g_stDepthScissorRect = { 0, 0, static_cast<LONG>( g_iDepthWidth ), static_cast<LONG>( g_iDepthHeight ) };
 
 //初始的默认摄像机的位置
 XMFLOAT3						g_f3EyePos = XMFLOAT3( 0.0f, 5.0f, -10.0f );  //眼睛位置
@@ -291,9 +295,18 @@ float							g_fPitch = 0.0f;			// 绕XZ平面的旋转量
 
 double							g_fPalstance = 3.0f * XM_PI / 180.0f;	//物体旋转的角速度，单位：弧度/秒
 
+// 演示模式开关：固定光源与场景，只让摄像机环绕世界中心，便于核对光照与阴影是否一致
+bool                            g_bFixedScene = true;        // true:关闭物体自转与弹跳，场景固定
+bool                            g_bOrbitCamera = true;       // true:摄像机自动绕世界中心旋转
+const FLOAT                     g_fCameraOrbitRadius = 14.0f;  // 摄像机环绕半径
+const FLOAT                     g_fCameraOrbitHeight = 6.0f;   // 摄像机高度
+const FLOAT                     g_fCameraOrbitSpeed = 0.35f;   // 环绕角速度(弧度/秒)
 XMFLOAT4X4						g_mxWorld = {}; //World Matrix
-XMFLOAT4X4						g_mxView = {}; //World Matrix
-XMFLOAT4X4						g_mxProjection = {}; //World Matrix
+XMFLOAT4X4						g_mxView = {}; //View Matrix
+XMFLOAT4X4						g_mxProjection = {}; //Projection Matrix
+// 阴影Pass专用的光源空间矩阵，避免修改摄像机矩阵造成正常渲染被污染
+XMFLOAT4X4						g_mxLightView = {}; //Light View Matrix
+XMFLOAT4X4						g_mxLightProjection = {}; //Light Projection Matrix
 
 // 全局线程参数
 const UINT						g_nMaxThread = 3;
@@ -651,7 +664,7 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
             stDepthShadowResDesc.Width = g_iDepthWidth;
             stDepthShadowResDesc.Height = g_iDepthHeight;
             stDepthShadowResDesc.DepthOrArraySize = 1;
-            stDepthShadowResDesc.MipLevels = 0;
+            stDepthShadowResDesc.MipLevels = 1;
             stDepthShadowResDesc.SampleDesc.Count = 1;
             stDepthShadowResDesc.SampleDesc.Quality = 0;
             stDepthShadowResDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -677,7 +690,7 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
             stDSResDesc.Width = g_iWndWidth;
             stDSResDesc.Height = g_iWndHeight;
             stDSResDesc.DepthOrArraySize = 1;
-            stDSResDesc.MipLevels = 0;
+            stDSResDesc.MipLevels = 1;
             stDSResDesc.SampleDesc.Count = 1;
             stDSResDesc.SampleDesc.Quality = 0;
             stDSResDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -916,7 +929,10 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
             stPSODesc.PS.BytecodeLength = 0;
             stPSODesc.PS.pShaderBytecode = nullptr;
             stPSODesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-            stPSODesc.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
+            // 阴影图必须渲染正面 否则阴影深度落在物体背面 贴地物体的接触点深度
+            // 与背面几乎相同 深度比较时接触处被误判为受光 形成一圈亮缝(peter-panning)
+            // 物体表面的自阴影改由PSMain里的接收点深度偏移来抑制
+            stPSODesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
             stPSODesc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
             stPSODesc.DSVFormat = emDepthShadowFormat;
             stPSODesc.NumRenderTargets = 0;
@@ -1278,35 +1294,36 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
 
             for ( int i = 0; i < GRS_NUM_LIGHTS; i++ )
             {
-                g_pstLights->m_stLights[i].m_v4Position  = { 0.0f, 10.0f, -5.0f, 0.0f };
-                g_pstLights->m_stLights[i].m_v4Direction = { 0.0, -1.0f, 1.0f, 0.0f };
+                // 光源放在场景左前上方，使阴影投向地面可见区域
+                g_pstLights->m_stLights[i].m_v4Position  = { -8.0f, 10.0f, -8.0f, 0.0f };
+                g_pstLights->m_stLights[i].m_v4Direction = { 1.0f, -1.0f, 1.0f, 0.0f };
                 g_pstLights->m_stLights[i].m_v4Falloff   = { 80.0f, 1.0f, 0.0f, 0.2f };
                 g_pstLights->m_stLights[i].m_v4Color     = { 1.0f, 0.9f, 0.9f, 1.0f };
 
                 XMVECTOR eye = XMLoadFloat4( &g_pstLights->m_stLights[i].m_v4Position );
-                //XMVECTOR at = XMVectorAdd( eye, XMLoadFloat4( &g_pstLights->m_stLights[i].m_v4Direction ) );
+                XMVECTOR at = XMVectorSet( 0.0f, 0.0f, 0.0f, 0.0f );
+                XMStoreFloat4( &g_pstLights->m_stLights[i].m_v4Direction, XMVectorSubtract( at, eye ) );
 
-                XMVECTOR at = XMVectorSet(0.0, -1.0f, 10.0f, 0.0f);
-                XMStoreFloat4(&g_pstLights->m_stLights[i].m_v4Direction, XMVectorSubtract(at,eye));
-               
                 XMVECTOR up = XMVectorSet( 0.0f, 1.0f, 0.0f, 0.0f );
 
                 XMStoreFloat4x4( &g_pstLights->m_stLights[i].m_mxView, XMMatrixLookAtLH( eye, at, up ) );
 
-                XMStoreFloat4x4(&g_pstLights->m_stLights[i].m_mxProjection
+                // 阴影贴图采样时使用的是标准的[-1,1] NDC到[0,1]纹理坐标变换
+                // 因此这里必须使用对称的正交投影范围，不能使用0~DepthWidth/Height
+                XMStoreFloat4x4( &g_pstLights->m_stLights[i].m_mxProjection
                     , XMMatrixOrthographicOffCenterLH(
-                          0.0f  
-                        , static_cast<float>(g_iDepthWidth)
-                        , 0.0f
-                        , static_cast<float>(g_iDepthHeight)
+                          -g_fShadowOrthoExtent
+                        , +g_fShadowOrthoExtent
+                        , -g_fShadowOrthoExtent
+                        , +g_fShadowOrthoExtent
                         , fNearPlane
-                        , fFarPlane));
-                    //, XMMatrixPerspectiveFovLH(XM_PIDIV2
-                    //    , (FLOAT)g_iDepthWidth / (FLOAT)g_iDepthHeight
-                    //    , fNearPlane
-                    //    , fFarPlane));
-               
+                        , fFarPlane ) );
+
             }
+
+            // 阴影Pass使用独立的光源空间矩阵，正常渲染继续使用摄像机矩阵
+            XMStoreFloat4x4( &g_mxLightView, XMLoadFloat4x4( &g_pstLights->m_stLights[0].m_mxView ) );
+            XMStoreFloat4x4( &g_mxLightProjection, XMLoadFloat4x4( &g_pstLights->m_stLights[0].m_mxProjection ) );
 
             g_pstLights->m_stLights[1].m_v4Color = { 0.0f, 0.0f, 0.0f, 1.0f };
             g_pstLights->m_stLights[2].m_v4Color = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -1408,6 +1425,10 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
         ULONGLONG n64tmCurrent = n64tmFrameStart;
         //计算旋转角度需要的变量
         double dModelRotationYAngle = 0.0f;
+        // 摄像机环绕世界中心的累计角度(弧度)
+        // 必须由帧间隔逐帧累加得到绝对角度；若用单帧耗时直接求值，角度会固定在首帧附近
+        // 并随帧耗时波动，表现为摄像机原地抖动、几乎不转动
+        double dCameraOrbitAngle = 0.0f;
 
         //起始的时候关闭一下两个命令列表，因为我们在开始渲染的时候都需要先reset它们，为了防止报错故先Close
         GRS_THROW_IF_FAILED( pICmdListPre->Close() );
@@ -1467,6 +1488,13 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
                         //下面这句代码相当于经典游戏消息循环中的OnUpdate函数中需要做的事情
                         dModelRotationYAngle += ( ( n64tmCurrent - n64tmFrameStart ) / 1000.0f ) * g_fPalstance;
 
+                        // 摄像机环绕角度与模型角度使用同一帧间隔累加，保证随时间连续变化
+                        dCameraOrbitAngle += ( ( n64tmCurrent - n64tmFrameStart ) / 1000.0f ) * g_fCameraOrbitSpeed;
+                        if ( dCameraOrbitAngle > XM_2PI )
+                        {
+                            dCameraOrbitAngle = fmod( dCameraOrbitAngle, XM_2PI );
+                        }
+
                         //旋转角度是2PI周期的倍数，去掉周期数，只留下相对0弧度开始的小于2PI的弧度即可
                         if ( dModelRotationYAngle > XM_2PI )
                         {
@@ -1478,22 +1506,13 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
 
                         XMStoreFloat4x4( &g_mxWorld, XMMatrixIdentity() );
 
-                        //// 变换光源
-                        //for ( int i = 0; i < GRS_NUM_LIGHTS; i++ )
-                        //{
-                        //    XMVECTOR eye = XMLoadFloat4( &g_pstLights->m_stLights[i].m_v4Position );
-                        //    XMVECTOR at = { 0.0f,0.0f,0.0f,0.0f };
-                        //    XMVECTOR up = XMVectorSet( 0.0f, 1.0f, 0.0f, 0.0f );
-
-                        //    XMStoreFloat4x4( &g_pstLights->m_stLights[i].m_mxView
-                        //        , XMMatrixLookAtLH( eye, at, up ) );
-                        //}
-                        //// 渲染阴影 以第一个光源的空间为 视空间
-                        //g_mxView = g_pstLights->m_stLights[0].m_mxView;
+                        // 阴影Pass由子线程使用g_mxLightView/g_mxLightProjection记录命令
+                        // 这里不再修改g_mxView/g_mxProjection，避免污染正常渲染矩阵
                     }
 
                     GRS_THROW_IF_FAILED( pICmdAllocPre->Reset() );
-                    GRS_THROW_IF_FAILED( pICmdListPre->Reset( pICmdAllocPre.Get(), pIPSOSecondPass.Get() ) );
+                    // 预处理列表只清阴影深度缓冲 必须绑定与D32深度视图匹配的ShadowPass管线
+                    GRS_THROW_IF_FAILED( pICmdListPre->Reset( pICmdAllocPre.Get(), pIPSOShadowPass.Get() ) );
 
                     GRS_THROW_IF_FAILED( pICmdAllocMid->Reset() );
                     GRS_THROW_IF_FAILED( pICmdListMid->Reset( pICmdAllocMid.Get(), pIPSOSecondPass.Get() ) );
@@ -1518,7 +1537,7 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
                         // 阴影贴图与窗口分辨率不同，需要改变视口（viewport）的参数以适应阴影贴图的尺寸。
                         // 如果不更新视口，最后的深度贴图要么太小要么就不完整。
                         pICmdListPre->RSSetViewports( 1, &g_stDepthViewPort );
-                        pICmdListPre->RSSetScissorRects( 1, &g_stScissorRect );
+                        pICmdListPre->RSSetScissorRects( 1, &g_stDepthScissorRect );
 
                         pICmdListPre->ClearDepthStencilView( stDSVHandle
                             , D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr );
@@ -1558,6 +1577,18 @@ int APIENTRY _tWinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    
                         //XMStoreFloat4x4(&g_mxWorld, XMMatrixRotationY(static_cast<float>(dModelRotationYAngle)));
 
                         //计算 摄像机空间视矩阵 view
+                        // 演示模式：光源与场景均固定，这里让摄像机围绕世界中心(原点)水平环绕
+                        // 摄像机位置由累计时间直接求出，不再依赖键盘状态，便于观察光照与阴影是否一致
+                        if ( g_bOrbitCamera )
+                        {
+                            const float fOrbitAngle = static_cast<float>( dCameraOrbitAngle );
+                            g_f3EyePos = XMFLOAT3( g_fCameraOrbitRadius * sinf( fOrbitAngle )
+                                , g_fCameraOrbitHeight
+                                , -g_fCameraOrbitRadius * cosf( fOrbitAngle ) );
+                            g_f3LockAt = XMFLOAT3( 0.0f, 0.0f, 0.0f );
+                            g_f3HeapUp = XMFLOAT3( 0.0f, 1.0f, 0.0f );
+                        }
+
                         XMStoreFloat4x4( &g_mxView
                             , XMMatrixLookAtLH(
                                 XMLoadFloat3( &g_f3EyePos )
@@ -1786,6 +1817,9 @@ UINT __stdcall RenderThread( void* pParam )
             = pThdPms->m_pID3D12Device4->GetDescriptorHandleIncrementSize( D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV );
 
         ST_GRS_MVP* pMVPBufModule = nullptr;
+        ComPtr<ID3D12Resource>			    pICBWVPShadow;
+        ComPtr<ID3D12DescriptorHeap>		pICBHeapShadow;
+        ST_GRS_MVP* pMVPBufShadow = nullptr;
         SIZE_T								szMVPBuf = GRS_UPPER( sizeof( ST_GRS_MVP ), 256 );
 
         D3D12_VERTEX_BUFFER_VIEW			stVBV = {};
@@ -2074,6 +2108,32 @@ UINT __stdcall RenderThread( void* pParam )
             // Map 之后就不再Unmap了 直接复制数据进去 这样每帧都不用map-copy-unmap浪费时间了
             GRS_THROW_IF_FAILED( pICBWVP->Map( 0, nullptr, reinterpret_cast<void**>( &pMVPBufModule ) ) );
 
+            // 阴影Pass专用常量缓冲 必须与Second Pass分开 否则两遍渲染记录命令时会写入同一块
+            // upload缓冲 等GPU执行时阴影Pass读到的将是被Second Pass覆盖后的摄像机矩阵
+            stBufferResSesc.Width = szMVPBuf;
+            GRS_THROW_IF_FAILED( pThdPms->m_pID3D12Device4->CreateCommittedResource(
+                &stUploadHeapProps
+                , D3D12_HEAP_FLAG_NONE
+                , &stBufferResSesc
+                , D3D12_RESOURCE_STATE_GENERIC_READ
+                , nullptr
+                , IID_PPV_ARGS( &pICBWVPShadow ) ) );
+            GRS_SET_D3D12_DEBUGNAME_COMPTR( pICBWVPShadow );
+            GRS_THROW_IF_FAILED( pICBWVPShadow->Map( 0, nullptr, reinterpret_cast<void**>( &pMVPBufShadow ) ) );
+
+            // 阴影Pass专用CBV堆 只放一个b0 供顶点着色器读取光源空间矩阵
+            D3D12_DESCRIPTOR_HEAP_DESC stShadowCBHeapDesc = {};
+            stShadowCBHeapDesc.NumDescriptors = 1;
+            stShadowCBHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            stShadowCBHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            GRS_THROW_IF_FAILED( pThdPms->m_pID3D12Device4->CreateDescriptorHeap( &stShadowCBHeapDesc, IID_PPV_ARGS( &pICBHeapShadow ) ) );
+            GRS_SET_D3D12_DEBUGNAME_COMPTR( pICBHeapShadow );
+
+            D3D12_CONSTANT_BUFFER_VIEW_DESC stShadowCBVDesc = {};
+            stShadowCBVDesc.BufferLocation = pICBWVPShadow->GetGPUVirtualAddress();
+            stShadowCBVDesc.SizeInBytes = static_cast<UINT>( szMVPBuf );
+            pThdPms->m_pID3D12Device4->CreateConstantBufferView( &stShadowCBVDesc
+                , pICBHeapShadow->GetCPUDescriptorHandleForHeapStart() );
         }
 
         //3、创建SRV堆 CBV SRV
@@ -2250,7 +2310,7 @@ UINT __stdcall RenderThread( void* pParam )
                         //==============================================================================
                         //使用主线程更新的统一帧时间更新下物体的物理状态等，这里仅演示球体上下跳动的样子
                         //启发式的向大家说明利用多线程渲染时，物理变换可以在不同的线程中，并且在不同的CPU上并行的执行
-                        if ( g_nThdSphere == pThdPms->m_nThreadIndex )
+                        if ( !g_bFixedScene && g_nThdSphere == pThdPms->m_nThreadIndex )
                         {// 球体多一个弹跳
                             if ( pThdPms->m_v4ModelPos.y >= 2.0f * fRawYPos )
                             {
@@ -2271,7 +2331,11 @@ UINT __stdcall RenderThread( void* pParam )
                         //==============================================================================
 
                         //计算旋转角度
-                        dModelRotationYAngle += ( ( pThdPms->m_nCurrentTime - pThdPms->m_nStartTime ) / 1000.0f ) * g_fPalstance;
+                        // 演示模式：固定场景时不累积自转角度，物体保持初始朝向
+                        if ( !g_bFixedScene )
+                        {
+                            dModelRotationYAngle += ( ( pThdPms->m_nCurrentTime - pThdPms->m_nStartTime ) / 1000.0f ) * g_fPalstance;
+                        }
 
                         //旋转角度是2PI周期的倍数，去掉周期数，只留下相对0弧度开始的小于2PI的弧度即可
                         if ( dModelRotationYAngle > XM_2PI )
@@ -2286,10 +2350,13 @@ UINT __stdcall RenderThread( void* pParam )
                         // Module * World
                         mxPosModule = XMMatrixMultiply( mxPosModule, XMLoadFloat4x4( &g_mxWorld ) );
 
+                        // 两遍渲染共用同一帧的模型矩阵 但必须写入各自独立的常量缓冲
                         XMStoreFloat4x4( &pMVPBufModule->g_mxModel, mxPosModule );
+                        XMStoreFloat4x4( &pMVPBufShadow->g_mxModel, mxPosModule );
 
-                        pMVPBufModule->g_mxView = g_mxView;
-                        pMVPBufModule->g_mxProjection = g_mxProjection;
+                        // 阴影Pass使用独立缓冲记录光源空间矩阵 不再污染Second Pass的摄像机矩阵
+                        pMVPBufShadow->g_mxView = g_mxLightView;
+                        pMVPBufShadow->g_mxProjection = g_mxLightProjection;
                     }
 
                     //命令分配器先Reset一下，刚才已经执行过了一个复制纹理的命令
@@ -2304,8 +2371,8 @@ UINT __stdcall RenderThread( void* pParam )
                             D3D12_CPU_DESCRIPTOR_HANDLE stDSVHandle = g_pIDSVHeap->GetCPUDescriptorHandleForHeapStart() ;
                             //设置渲染目标(阴影渲染只绘制到深度缓冲就行)
                             pThdPms->m_pICmdListShadow->OMSetRenderTargets( 0, nullptr, FALSE, &stDSVHandle );
-                            pThdPms->m_pICmdListShadow->RSSetViewports( 1, &g_stViewPort );
-                            pThdPms->m_pICmdListShadow->RSSetScissorRects( 1, &g_stScissorRect );
+                            pThdPms->m_pICmdListShadow->RSSetViewports( 1, &g_stDepthViewPort );
+                            pThdPms->m_pICmdListShadow->RSSetScissorRects( 1, &g_stDepthScissorRect );
                         }
                         //---------------------------------------------------------------------------------------------
 
@@ -2314,11 +2381,11 @@ UINT __stdcall RenderThread( void* pParam )
                         {//平面不参与阴影渲染
                             pThdPms->m_pICmdListShadow->SetGraphicsRootSignature( pThdPms->m_pIRSShadowPass );
                             pThdPms->m_pICmdListShadow->SetPipelineState( pThdPms->m_pIPSOShadowPass );
-                            ID3D12DescriptorHeap* ppHeapsSphere[] = { pICBVSRVHeap.Get() };
-                            pThdPms->m_pICmdListShadow->SetDescriptorHeaps( _countof( ppHeapsSphere ), ppHeapsSphere );
+                            ID3D12DescriptorHeap* ppHeapsShadow[] = { pICBHeapShadow.Get() };
+                            pThdPms->m_pICmdListShadow->SetDescriptorHeaps( _countof( ppHeapsShadow ), ppHeapsShadow );
 
-                            D3D12_GPU_DESCRIPTOR_HANDLE stGPUSRVHandle = pICBVSRVHeap->GetGPUDescriptorHandleForHeapStart() ;
-                            //设置CBV
+                            D3D12_GPU_DESCRIPTOR_HANDLE stGPUSRVHandle = pICBHeapShadow->GetGPUDescriptorHandleForHeapStart() ;
+                            //设置CBV 阴影Pass专用的光源空间矩阵
                             pThdPms->m_pICmdListShadow->SetGraphicsRootDescriptorTable( 0, stGPUSRVHandle );
 
                             //注意我们使用的渲染手法是三角形列表，也就是通常的Mesh网格
@@ -2341,8 +2408,9 @@ UINT __stdcall RenderThread( void* pParam )
                 case EM_GRS_RS_STARTRENDER:
                 {//Second Pass Scene Render
                     // OnUpdate()
-                    {// 重新更新下View 换回摄像机空间
+                    {// 只更新Second Pass自己的摄像机矩阵 阴影缓冲不再受影响
                         pMVPBufModule->g_mxView = g_mxView;
+                        pMVPBufModule->g_mxProjection = g_mxProjection;
                     }
                     //命令分配器先Reset一下，刚才已经执行过了一个复制纹理的命令
                     GRS_THROW_IF_FAILED( pThdPms->m_pICmdAlloc->Reset() );

@@ -80,7 +80,8 @@ float4 PSMain(ST_GRS_HLSL_PBR_PS_INPUT stPSInput) : SV_TARGET
 
     // 计算切空间
     float3 up = float3(0.0f, 1.0f, 0.0f);
-    if (dot(up, stPSInput.m_v4WNormal.xyz) < 1e-6)
+    // 仅在 up 与法线几乎平行时才切换，避免球体极点退化与赤道处的切线基跳变
+    if (abs(dot(up, stPSInput.m_v4WNormal.xyz)) > 0.999f)
     {
         up = float3(1.0f, 0.0f, 0.0f);
     }
@@ -133,7 +134,8 @@ float4 PSMain(ST_GRS_HLSL_PBR_PS_INPUT stPSInput) : SV_TARGET
         // Cook-Torrance BRDF
         float   NDF = DistributionGGX(N, H, fRoughness);
         float   G = GeometrySmith_DirectLight(NdotV ,NdotL , fRoughness);
-        float3  F = FresnelSchlick(NdotV , F0);
+        // Cook-Torrance 直接光照的菲涅尔项取半角向量与视向量的夹角，不是 NdotV
+        float3  F = FresnelSchlick(max(dot(H, V), 0.0f), F0);
 
         float3 numerator = NDF * G * F;
         float  denominator = 4.0 * NdotV * NdotL + 0.0001; // + 0.0001 to prevent divide by zero

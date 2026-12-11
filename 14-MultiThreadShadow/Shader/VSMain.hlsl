@@ -22,8 +22,9 @@ ST_PS_INPUT VSMain(float4 v4Position : POSITION, float4 v4Normal : NORMAL, float
 
     stOutput.v4Position = v4NewPosition;
     stOutput.v2UV       = v2UV;
+    // 顶点法线保持与顶点位置一致的右手/左手约定，不能翻转 Z 分量。
+    // 原翻转会让光照方向相对阴影光源在 XZ 平面上镜像 90 度，导致受光面与投影方向不符。
     stOutput.v4Normal   = v4Normal;
-    stOutput.v4Normal.z *= -1.0f;
     stOutput.v4Tangent  = v4Tangent;
 
     return stOutput;

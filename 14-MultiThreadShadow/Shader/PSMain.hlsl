@@ -7,7 +7,11 @@ SamplerState g_SampleWrap : register(s0);
 SamplerState g_SampleClamp : register(s1);
 
 #define GRS_NUM_LIGHTS 3
-#define GRS_SHADOW_DEPTH_BIAS 0.05f
+// 接收点深度偏移，用来抑制物体表面的自阴影(acne)。正交深度范围[1,125]，跨度124。
+// 阴影Pass改为渲染正面后，阴影图存的是物体朝光源面的深度，这个偏移让接收点在
+// 比较时更靠近光源，消除表面条纹。接触处的亮缝(peter-panning)不是这里造成的，
+// 而是阴影Pass的剔除模式，见.cpp中阴影PSO的注释。
+#define GRS_SHADOW_DEPTH_BIAS 0.002f
 
 struct ST_LIGHT_STATE
 {
@@ -29,7 +33,7 @@ cbuffer CB_LIGHT_DATA : register(b1)
 struct ST_PS_INPUT
 {
     float4 v4Position       : SV_POSITION;
-    float4 v4WorldPosition  : POSITION;
+    float4 v4WorldPosition  : TEXCOORD1;
     float2 v2UV             : TEXCOORD0;
     float4 v4Normal         : NORMAL;
     float4 v4Tangent        : TANGENT;
@@ -44,10 +48,11 @@ float3 CalcPerPixelNormal(float2 vTexcoord, float3 vVertNormal, float3 vVertTang
     vVertTangent = normalize(vVertTangent);
 
     float3 vVertBinormal = normalize(cross(vVertNormal,vVertTangent));
-    // 生成切空间变换矩阵（逆矩阵就是从世界空间变换到切线空间）
-    float3x3 mTangentSpaceToWorldSpace = float3x3(vVertTangent, vVertNormal,  vVertBinormal);
 
-    mTangentSpaceToWorldSpace = transpose(mTangentSpaceToWorldSpace);
+    // 切空间到世界空间的变换矩阵 三行依次是 Tangent/Binormal/Normal
+    // HLSL 的 mul(行向量, 矩阵) 等价于 x*Tangent + y*Binormal + z*Normal
+    // 注意不能用 float3x3(T,N,B) 再 transpose 那样得到的是三个点积 法线方向会错
+    float3x3 mTangentSpaceToWorldSpace = float3x3(vVertTangent, vVertBinormal, vVertNormal);
 
     // 采样逐像素法线
     float3 vBumpNormal = (float3)g_t2dNormalMap.Sample(g_SampleWrap, vTexcoord);
@@ -84,9 +89,10 @@ float4 CalcLightingColor(float3 vLightPos, float3 vLightDir, float4 vLightColor,
 }
 
 //--------------------------------------------------------------------------------------
-// 测试有多少像素是在阴影中，使用2x2百分比接近过滤。
+// 测试有多少像素是在阴影中，使用3x3百分比接近过滤。
+// 采样器是POINT 增大滤波核才能真正软化阴影边缘 2x2只有一个纹素范围 容易形成硬边
 //--------------------------------------------------------------------------------------
-float4 CalcUnshadowedAmountPCF2x2(int lightIndex, float4 vPosWorld)
+float CalcUnshadowedAmountPCF3x3(int lightIndex, float4 vPosWorld)
 {
     // Compute pixel v4Position in light space.
     float4 vLightSpacePos = vPosWorld;
@@ -102,27 +108,35 @@ float4 CalcUnshadowedAmountPCF2x2(int lightIndex, float4 vPosWorld)
     // Depth bias to avoid pixel self-shadowing.
     float vLightSpaceDepth = vLightSpacePos.z - GRS_SHADOW_DEPTH_BIAS;
 
-    // Find sub-pixel weights.
-    
-    float2 vShadowMapDims = float2(1280.0f, 720.0f); // need to keep in sync with .cpp file
+    float2 vShadowMapDims = float2(2048.0f, 2048.0f); // need to keep in sync with .cpp file
     g_t2dShadowMap.GetDimensions(vShadowMapDims.x, vShadowMapDims.y);
 
-    float4 vSubPixelCoords = float4(1.0f, 1.0f, 1.0f, 1.0f);
-    vSubPixelCoords.xy = frac(vShadowMapDims * vShadowTexCoord);
-    vSubPixelCoords.zw = 1.0f - vSubPixelCoords.xy;
-    float4 vBilinearWeights = vSubPixelCoords.zxzx * vSubPixelCoords.wwyy;
+    // 光源视锥之外的像素按完全受光处理 避免clamp采样产生错误的边缘阴影
+    if (vShadowTexCoord.x < 0.0f || vShadowTexCoord.x > 1.0f ||
+        vShadowTexCoord.y < 0.0f || vShadowTexCoord.y > 1.0f ||
+        vLightSpaceDepth < 0.0f || vLightSpaceDepth > 1.0f)
+    {
+        return 1.0f;
+    }
 
-    // 2x2 percentage closer filtering.
+    // 3x3 percentage closer filtering 以当前纹素为中心向四周各扩展一个纹素
+    // 3x3共9个点 边缘过渡带从1个纹素扩大到约3个纹素 过渡更柔和
     float2 vTexelUnits = 1.0f / vShadowMapDims;
-    float4 vShadowDepths;
-    vShadowDepths.x = g_t2dShadowMap.Sample(g_SampleClamp, vShadowTexCoord).x;
-    vShadowDepths.y = g_t2dShadowMap.Sample(g_SampleClamp, vShadowTexCoord + float2(vTexelUnits.x, 0.0f)).x;
-    vShadowDepths.z = g_t2dShadowMap.Sample(g_SampleClamp, vShadowTexCoord + float2(0.0f, vTexelUnits.y)).x;
-    vShadowDepths.w = g_t2dShadowMap.Sample(g_SampleClamp, vShadowTexCoord + vTexelUnits).x;
+    float fUnshadowed = 0.0f;
 
-    // What weighted fraction of the 4 samples are nearer to the light than this pixel?
-    float4 vShadowTests = (vShadowDepths >= vLightSpaceDepth) ? 1.0f : 0.0f;
-    return dot(vBilinearWeights, vShadowTests);
+    [unroll]
+    for ( int y = -1; y <= 1; y++ )
+    {
+        [unroll]
+        for ( int x = -1; x <= 1; x++ )
+        {
+            float fDepth = g_t2dShadowMap.Sample( g_SampleClamp
+                , vShadowTexCoord + float2( (float)x, (float)y ) * vTexelUnits ).x;
+            fUnshadowed += ( fDepth >= vLightSpaceDepth ) ? 1.0f : 0.0f;
+        }
+    }
+
+    return fUnshadowed / 9.0f;
 }
 
 float4 PSMain(ST_PS_INPUT stPSinput) : SV_TARGET
@@ -143,75 +157,17 @@ float4 PSMain(ST_PS_INPUT stPSinput) : SV_TARGET
 
         if ( 1 == bIsSampleShadowMap && i == 0 )
         {
-            lightPass *= CalcUnshadowedAmountPCF2x2(i, stPSinput.v4WorldPosition);
+            float fUnshadowed = CalcUnshadowedAmountPCF3x3(i, stPSinput.v4WorldPosition);
+            // 阴影区保留一点直射光 避免只剩0.1环境光导致死黑 0.28是天空漫反射的近似
+            lightPass *= lerp( 0.28f, 1.0f, fUnshadowed );
         }
         totalLight += lightPass;
     }
 
     //return float4(pixelNormal, 1.0f);
-
-    float4 vLightSpacePos = stPSinput.v4WorldPosition;
-    vLightSpacePos = mul(vLightSpacePos, stLights[0].mxView);
-    vLightSpacePos = mul(vLightSpacePos, stLights[0].mxProjection);
-
-    //return vLightSpacePos;
-    vLightSpacePos.xyz /= vLightSpacePos.w;
-
-    //return vLightSpacePos;
-
-    float2 v2LightCoord = 0.5f * vLightSpacePos.xy + 0.5f;
-    v2LightCoord.y = 1.0f - v2LightCoord.y;
-    float4 fPixelColor = diffuseColor;
-    float fDepthValue = g_t2dShadowMap.Sample(g_SampleClamp, v2LightCoord).r;
-
-    vLightSpacePos.z -= GRS_SHADOW_DEPTH_BIAS;
-
-    //return float4(fDepthValue, fDepthValue, fDepthValue, 1.0f);
-
-    if ( vLightSpacePos.z < fDepthValue )
-    {
-        fPixelColor += v3AmbientColor;
-        float lightIntensity = saturate(-dot(pixelNormal.xyz, stLights[0].v4Direction.xyz));
-        if ( lightIntensity > 0.0f )
-        {
-    
-            fPixelColor += (diffuseColor * lightIntensity);
-        }
-    }
-    else
-    {
-        fPixelColor -= v3AmbientColor;
-    }
-
-    //return fPixelColor;
-    //return float4(vLightSpacePos.z, vLightSpacePos.z, vLightSpacePos.z, 1.0f);
-
-    //return vLightSpacePos;
-    //
-    //return CalcUnshadowedAmountPCF2x2(0, stPSinput.v4WorldPosition);
-    
-    //float d = g_t2dShadowMap.Sample(g_SampleClamp, stPSinput.v2UV);
-    //return float4(d, d, d, 1.0f);
     //return (pixelNormal.xyz/length(pixelNormal.xyz),1.0f);
-       
+
     return diffuseColor * saturate(totalLight);
-}
-
-float ShadowCalculation(float4 fragPosLightSpace)
-{
-    // 执行透视除法
-    float4 projCoords = fragPosLightSpace;
-    projCoords.xyz /= projCoords.w;
-    // 变换到[0,1]的范围
-    projCoords = projCoords * 0.5 + 0.5;
-    // 取得最近点的深度(使用[0,1]范围下的fragPosLight当坐标)
-    float closestDepth = g_t2dShadowMap.Sample(g_SampleClamp, projCoords.xy).r;
-    // 取得当前片段在光源视角下的深度
-    float currentDepth = projCoords.z;
-    // 检查当前片段是否在阴影中
-    float shadow = currentDepth > closestDepth ? 1.0f : 0.0f;
-
-    return shadow;
 }
 
 //float4 PSMain(ST_PS_INPUT stPSin) : SV_TARGET

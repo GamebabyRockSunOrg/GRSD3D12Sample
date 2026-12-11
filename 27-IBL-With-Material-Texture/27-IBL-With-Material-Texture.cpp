@@ -374,6 +374,21 @@ struct ST_GRS_CAMERA_CONTROL
 ST_GRS_CAMERA g_stCamera = {};
 ST_GRS_CAMERA_CONTROL g_stCameraControl = {};
 
+//--------------------------------------------------------------------------------------
+// 摄像机控制：与 24 号示例一致，以 yaw/pitch 描述朝向；保留本示例的 ST_GRS_CAMERA 结构
+//--------------------------------------------------------------------------------------
+FLOAT    g_fYaw = 0.0f;                  // 绕 Y 轴的偏航角（弧度），0 时看向 +Z
+FLOAT    g_fPitch = 0.0f;                // 俯仰角（弧度），正值抬头
+FLOAT    g_fMoveSpeed = 8.0f;            // 键盘移动速度（世界单位/秒）
+FLOAT    g_fMouseTurnSpeed = 0.005f;     // 鼠标拖拽旋转灵敏度（弧度/像素）
+FLOAT    g_fMousePanSpeed = 0.012f;      // 鼠标右键拖拽平移灵敏度（世界单位/像素）
+FLOAT    g_fWheelSpeed = 2.0f;           // 滚轮前后移动速度（世界单位/刻度）
+
+BOOL     g_bKeyState[256] = {};          // 按键状态表，支持连续按键移动
+BOOL     g_bLMouseDown = FALSE;          // 左键按下：拖拽旋转视角
+BOOL     g_bRMouseDown = FALSE;          // 右键按下：拖拽平移视角
+POINT    g_stLastMousePos = {};          // 上一次鼠标位置，用于计算拖拽增量
+
 BOOL     g_bWorldRotate = TRUE;
 // 场景的旋转角速度（弧度/s）
 float    g_fPalstance = 15.0f;
@@ -454,6 +469,10 @@ TCHAR    g_pszHDRFilePath[MAX_PATH] = {};
 
 void OnSize(UINT width, UINT height, bool minimized);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+VOID GRSUpdateCameraLookAt(VOID);
+VOID GRSUpdateCameraMove(FLOAT fDeltaTimeInMS);
+VOID GRSResetCamera(VOID);
+
 
 int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    lpCmdLine, int nCmdShow)
 {
@@ -5006,6 +5025,9 @@ int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR    l
                 }
 
                 // 平凡的世界
+                // 相机：按帧间隔连续积分键盘位移（相对当前视角）
+                GRSUpdateCameraMove(fDeltaTime);
+
                 g_stWorldConstData.m_pstSceneMatrix->m_mxWorld
                     = XMMatrixIdentity();
 
@@ -5571,123 +5593,179 @@ VOID QuaternionWithVector(XMVECTOR& v1, XMVECTOR& v2, XMVECTOR& vQ)
     vQ = XMVectorSetW(vQ, XMVectorGetX(XMVector3Dot(v1n, v2n)));
 }
 
+//--------------------------------------------------------------------------------------
+// 由 yaw/pitch 派生本示例的视线方向与上方向量
+//--------------------------------------------------------------------------------------
+VOID GRSUpdateCameraLookAt(VOID)
+{
+    FLOAT fCosPitch = cosf(g_fPitch);
+    g_stCamera.m_v4LookDir = XMVectorSet(
+        fCosPitch * sinf(g_fYaw),
+        sinf(g_fPitch),
+        fCosPitch * cosf(g_fYaw),
+        0.0f);
+    g_stCamera.m_v4UpDir = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+}
+
+//--------------------------------------------------------------------------------------
+// 每帧按 delta time 累计键盘位移：方向相对当前视角，斜向归一化，与帧率无关
+//--------------------------------------------------------------------------------------
+VOID GRSUpdateCameraMove(FLOAT fDeltaTimeInMS)
+{
+    FLOAT fSeconds = fDeltaTimeInMS / 1000.0f;
+    if (fSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    FLOAT fForward = 0.0f;
+    FLOAT fSide = 0.0f;
+    FLOAT fVertical = 0.0f;
+
+    if (g_bKeyState['W']) { fForward += 1.0f; }
+    if (g_bKeyState['S']) { fForward -= 1.0f; }
+    if (g_bKeyState['D']) { fSide += 1.0f; }
+    if (g_bKeyState['A']) { fSide -= 1.0f; }
+    if (g_bKeyState['R'] || g_bKeyState[VK_PRIOR]) { fVertical += 1.0f; }
+    if (g_bKeyState['F'] || g_bKeyState[VK_CONTROL] || g_bKeyState[VK_NEXT]) { fVertical -= 1.0f; }
+
+    if (0.0f == fForward && 0.0f == fSide && 0.0f == fVertical)
+    {
+        return;
+    }
+
+    // 前方取视线在 XZ 平面的投影；左手系右方向 = up × forward
+    XMVECTOR vForward = XMVectorSet(sinf(g_fYaw), 0.0f, cosf(g_fYaw), 0.0f);
+    XMVECTOR vRight = XMVector3Normalize(XMVector3Cross(g_stCamera.m_v4UpDir, vForward));
+
+    XMVECTOR vMove = XMVectorAdd(
+        XMVectorScale(vForward, fForward),
+        XMVectorScale(vRight, fSide));
+    vMove = XMVectorAdd(vMove, XMVectorScale(g_stCamera.m_v4UpDir, fVertical));
+
+    // 斜向归一化，避免对角线方向移动更快
+    vMove = XMVector3Normalize(vMove);
+
+    g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos
+        , XMVectorScale(vMove, g_fMoveSpeed * fSeconds));
+    GRSUpdateCameraLookAt();
+}
+
+//--------------------------------------------------------------------------------------
+// 重置相机到初始位置与朝向（保留本示例既有的 F2 重置键）
+//--------------------------------------------------------------------------------------
+VOID GRSResetCamera(VOID)
+{
+    g_stCamera.m_v4EyePos = XMVectorSet(0.0f, 1.0f, -10.0f, 1.0f);
+    g_fYaw = 0.0f;
+    g_fPitch = 0.0f;
+    ::SecureZeroMemory(g_bKeyState, sizeof(g_bKeyState));
+    GRSUpdateCameraLookAt();
+}
+
+//--------------------------------------------------------------------------------------
+// 与 24 号示例一致的鼠标操作：左键拖拽旋转，右键拖拽平移，滚轮沿视线推进
+//--------------------------------------------------------------------------------------
 BOOL GRSCameraProcessMouseMsg(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    if (WM_LBUTTONDOWN == message)
+    if (WM_LBUTTONDOWN == message || WM_RBUTTONDOWN == message)
     {
         ::SetCapture(hWnd);
-        ScreenPt2Vector(
-            (float)LOWORD(lParam)
-            , (float)HIWORD(lParam)
-            , (float)g_stD3DDevice.m_iWndWidth
-            , (float)g_stD3DDevice.m_iWndHeight
-            , g_stCameraControl.m_fRadius
-            , g_stCameraControl.m_vCameraPosStart);
-
-        //g_qCameraStart = g_qCameraMoves;
-
+        g_stLastMousePos.x = (LONG)(short)LOWORD(lParam);
+        g_stLastMousePos.y = (LONG)(short)HIWORD(lParam);
+        if (WM_LBUTTONDOWN == message)
+        {
+            g_bLMouseDown = TRUE;   // 左键：旋转视角
+        }
+        else
+        {
+            g_bRMouseDown = TRUE;   // 右键：平移视角
+        }
         return TRUE;
     }
 
-    if ((WM_MOUSEMOVE == message) && (MK_LBUTTON & wParam))
+    if (WM_MOUSEMOVE == message && (g_bLMouseDown || g_bRMouseDown))
     {
-        float fMoveX = (float)(short)LOWORD(lParam);
-        float fMoveY = (float)(short)HIWORD(lParam);
+        LONG lMouseX = (LONG)(short)LOWORD(lParam);
+        LONG lMouseY = (LONG)(short)HIWORD(lParam);
+        FLOAT fDx = (FLOAT)(lMouseX - g_stLastMousePos.x);
+        FLOAT fDy = (FLOAT)(lMouseY - g_stLastMousePos.y);
+        g_stLastMousePos.x = lMouseX;
+        g_stLastMousePos.y = lMouseY;
 
-        ScreenPt2Vector(fMoveX
-            , fMoveY
-            , (float)g_stD3DDevice.m_iWndWidth
-            , (float)g_stD3DDevice.m_iWndHeight
-            , g_stCameraControl.m_fRadius
-            , g_stCameraControl.m_vCameraPosMoves);
+        if (g_bLMouseDown)
+        {
+            g_fYaw += fDx * g_fMouseTurnSpeed;
+            g_fPitch -= fDy * g_fMouseTurnSpeed;  // 鼠标下移 -> 低头
 
-        QuaternionWithVector(g_stCameraControl.m_vCameraPosStart, g_stCameraControl.m_vCameraPosMoves, g_stCameraControl.m_qCameraMoves);
-
-        g_stCameraControl.m_qCameraMoves = XMQuaternionMultiply(g_stCameraControl.m_qCameraStart, g_stCameraControl.m_qCameraMoves);
-
-        XMMATRIX mxRot = XMMatrixRotationQuaternion(g_stCameraControl.m_qCameraMoves);
-
-        g_stCamera.m_v4LookDir = XMVector3Transform(g_stCamera.m_v4LookDir, mxRot);
-        g_stCamera.m_v4UpDir = XMVector3Transform(g_stCamera.m_v4UpDir, mxRot);
-
-        XMVECTOR vRight = XMVector3Cross(g_stCamera.m_v4UpDir, g_stCamera.m_v4LookDir);
-        g_stCamera.m_v4UpDir = XMVector3Cross(g_stCamera.m_v4LookDir, vRight);
-
+            FLOAT fPitchLimit = XM_PIDIV2 - 0.05f;
+            if (g_fPitch > fPitchLimit) { g_fPitch = fPitchLimit; }
+            if (g_fPitch < -fPitchLimit) { g_fPitch = -fPitchLimit; }
+            GRSUpdateCameraLookAt();
+        }
+        else
+        {
+            XMVECTOR vForward = XMVectorSet(sinf(g_fYaw), 0.0f, cosf(g_fYaw), 0.0f);
+            XMVECTOR vRight = XMVector3Normalize(XMVector3Cross(g_stCamera.m_v4UpDir, vForward));
+            g_stCamera.m_v4EyePos = XMVectorSubtract(g_stCamera.m_v4EyePos
+                , XMVectorScale(vRight, fDx * g_fMousePanSpeed));
+            g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos
+                , XMVectorScale(g_stCamera.m_v4UpDir, fDy * g_fMousePanSpeed));
+            GRSUpdateCameraLookAt();
+        }
         return TRUE;
     }
 
-    if (WM_LBUTTONUP == message)
+    if (WM_LBUTTONUP == message || WM_RBUTTONUP == message)
     {
-        ::ReleaseCapture();
+        if (WM_LBUTTONUP == message)
+        {
+            g_bLMouseDown = FALSE;
+        }
+        else
+        {
+            g_bRMouseDown = FALSE;
+        }
+        if (!g_bLMouseDown && !g_bRMouseDown)
+        {
+            ::ReleaseCapture();
+        }
+        return TRUE;
+    }
+
+    if (WM_MOUSEWHEEL == message)
+    {
+        FLOAT fWheel = (FLOAT)(short)HIWORD(wParam) / (FLOAT)WHEEL_DELTA;
+        g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos
+            , XMVectorScale(g_stCamera.m_v4LookDir, fWheel * g_fWheelSpeed));
         return TRUE;
     }
 
     return FALSE;
 }
 
+//--------------------------------------------------------------------------------------
+// 方向键沿用代码库其他示例的语义：旋转视角而非平移；平移改由 WASD 连续积分完成
+//--------------------------------------------------------------------------------------
 BOOL GRSCameraProcessKeyMsg(UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (WM_KEYDOWN != message)
     {
         return FALSE;
     }
-    BOOL bRet = FALSE;
-    USHORT n16KeyCode = (wParam & 0xFF);
+    USHORT n16KeyCode = (USHORT)(wParam & 0xFF);
 
-    //-------------------------------------------------------------------------------
-    // 基本摄像机位置移动操作
-    float fMoveSpeed = 1.0f;
-    float fDeltaDisplacement = fMoveSpeed;// fmax(fMoveSpeed * g_stTimer.m_fDeltaTimeInMS, 0.5f);
+    FLOAT fKeyTurn = XM_PIDIV4 * 0.02f;
+    if (VK_UP == n16KeyCode) { g_fPitch += fKeyTurn; }
+    if (VK_DOWN == n16KeyCode) { g_fPitch -= fKeyTurn; }
+    if (VK_LEFT == n16KeyCode) { g_fYaw += fKeyTurn; }
+    if (VK_RIGHT == n16KeyCode) { g_fYaw -= fKeyTurn; }
 
-    XMVECTOR vVelocity = { 0.0f,0.0f,0.0f,0.0f };
-
-    // Z-轴
-    if (VK_UP == n16KeyCode || 'w' == n16KeyCode || 'W' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetZ(vVelocity, fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    if (VK_DOWN == n16KeyCode || 's' == n16KeyCode || 'S' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetZ(vVelocity, -fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    // X-轴
-    if (VK_LEFT == n16KeyCode || 'a' == n16KeyCode || 'A' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetX(vVelocity, fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    if (VK_RIGHT == n16KeyCode || 'd' == n16KeyCode || 'D' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetX(vVelocity, -fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    // Y-轴
-    if (VK_PRIOR == n16KeyCode || 'r' == n16KeyCode || 'R' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetY(vVelocity, fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    if (VK_NEXT == n16KeyCode || 'f' == n16KeyCode || 'F' == n16KeyCode)
-    {
-        vVelocity = XMVectorSetY(vVelocity, -fDeltaDisplacement);
-        bRet = TRUE;
-    }
-
-    XMVECTOR vRight = XMVector3Cross(g_stCamera.m_v4UpDir, g_stCamera.m_v4LookDir);
-
-    g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos, XMVectorScale(vRight, XMVectorGetX(vVelocity)));
-    g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos, XMVectorScale(g_stCamera.m_v4UpDir, XMVectorGetY(vVelocity)));
-    g_stCamera.m_v4EyePos = XMVectorAdd(g_stCamera.m_v4EyePos, XMVectorScale(g_stCamera.m_v4LookDir, XMVectorGetZ(vVelocity)));
-
-    //-------------------------------------------------------------------------------
-    return bRet;
+    FLOAT fPitchLimit = XM_PIDIV2 - 0.05f;
+    if (g_fPitch > fPitchLimit) { g_fPitch = fPitchLimit; }
+    if (g_fPitch < -fPitchLimit) { g_fPitch = -fPitchLimit; }
+    GRSUpdateCameraLookAt();
+    return TRUE;
 }
 
 
@@ -5708,16 +5786,25 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     }
     break;
     case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MOUSEWHEEL:
     {
         GRSCameraProcessMouseMsg(hWnd, message, wParam, lParam);
+        return 0;
     }
-    break;
+
 
     case WM_KEYDOWN:
     {
         USHORT n16KeyCode = (wParam & 0xFF);
+        if (n16KeyCode < 256)
+        {
+            g_bKeyState[n16KeyCode] = TRUE;   // 记录按下状态，供每帧连续移动使用
+        }
+
         if (VK_ESCAPE == n16KeyCode)
         {// Esc键退出
             ::DestroyWindow(hWnd);
@@ -5734,11 +5821,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
 
         if (VK_F2 == n16KeyCode)
-        {// F3键
-            // 还原相机位置
-            g_stCamera.m_v4EyePos = XMVectorSet(0.0f, 10.0f, -10.0f, 1.0f); // 位置
-            g_stCamera.m_v4LookDir = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);   // 朝向
-            g_stCamera.m_v4UpDir = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);     // 上方            
+        {// F2键：重置相机到初始位置与朝向（保留本示例既有的重置键）
+            GRSResetCamera();
         }
         //-------------------------------------------------------------------------------
         // 基本摄像机位置移动操作
@@ -5781,6 +5865,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
     }
     break;
+    case WM_KEYUP:
+    {// 按键抬起：清除按下状态
+        USHORT n16KeyCode = (USHORT)(wParam & 0xFF);
+        if (n16KeyCode < 256)
+        {
+            g_bKeyState[n16KeyCode] = FALSE;
+        }
+        return 0;
+    }
+
     case WM_SIZE:
     {
         ::GetClientRect(hWnd, &g_stD3DDevice.m_rtWndClient);

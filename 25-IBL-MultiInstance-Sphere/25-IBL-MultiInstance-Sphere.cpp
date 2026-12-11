@@ -310,8 +310,24 @@ TCHAR    g_pszAssetsPath[MAX_PATH] = {};
 TCHAR    g_pszHDRFilePath[MAX_PATH] = {};
 
 XMVECTOR g_v4EyePos = XMVectorSet(0.0f, 1.0f, -10.0f, 0.0f);  //眼睛位置
-XMVECTOR g_v4LookAt = XMVectorSet(0.0f, 1.0f, 1.0f, 0.0f);	//眼睛所盯的位置
+XMVECTOR g_v4LookAt = XMVectorSet(0.0f, 1.0f, 1.0f, 0.0f);	//眼睛所盯的位置（由朝向实时派生）
 XMVECTOR g_v4UpDir = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);   //头部正上方位置
+
+//--------------------------------------------------------------------------------------
+// 摄像机控制：以 yaw/pitch 描述朝向，眼睛位置为唯一权威，盯视点由朝向实时派生
+//--------------------------------------------------------------------------------------
+FLOAT    g_fYaw = 0.0f;                  // 绕 Y 轴的偏航角（弧度），0 时看向 +Z
+FLOAT    g_fPitch = 0.0f;                // 俯仰角（弧度），正值抬头
+FLOAT    g_fLockDist = 11.0f;            // 眼睛到盯视点的距离
+FLOAT    g_fMoveSpeed = 8.0f;            // 键盘移动速度（世界单位/秒）
+FLOAT    g_fMouseTurnSpeed = 0.005f;     // 鼠标拖拽旋转灵敏度（弧度/像素）
+FLOAT    g_fMousePanSpeed = 0.012f;      // 鼠标右键拖拽平移灵敏度（世界单位/像素）
+FLOAT    g_fWheelSpeed = 2.0f;           // 滚轮前后移动速度（世界单位/刻度）
+
+BOOL     g_bKeyState[256] = {};          // 按键状态表，支持连续按键移动
+BOOL     g_bLMouseDown = FALSE;          // 左键按下：拖拽旋转视角
+BOOL     g_bRMouseDown = FALSE;          // 右键按下：拖拽平移视角
+POINT    g_stLastMousePos = {};          // 上一次鼠标位置，用于计算拖拽增量
 
 float    g_fNear = 0.1f;
 float    g_fFar = 200000.0f;    // for Skybox set so far
@@ -396,6 +412,78 @@ ST_GRS_COMMAND_SIGNATURE_ARGUMENTS_BUFFER   g_stCmdSignArg4DrawBalls;
 
 void OnSize(UINT width, UINT height, bool minimized);
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+
+//--------------------------------------------------------------------------------------
+// 由 yaw/pitch 与当前眼睛位置派生盯视点，保证朝向与位置始终一致
+//--------------------------------------------------------------------------------------
+VOID GRSUpdateCameraLookAt(VOID)
+{
+    FLOAT fCosPitch = cosf(g_fPitch);
+    XMVECTOR vDir = XMVectorSet(
+        fCosPitch * sinf(g_fYaw),
+        sinf(g_fPitch),
+        fCosPitch * cosf(g_fYaw),
+        0.0f);
+    g_v4LookAt = XMVectorAdd(g_v4EyePos, XMVectorScale(vDir, g_fLockDist));
+}
+
+//--------------------------------------------------------------------------------------
+// 每帧按 delta time 累计键盘位移：方向相对当前视角，斜向归一化，与帧率无关
+//--------------------------------------------------------------------------------------
+VOID GRSUpdateCameraMove(FLOAT fDeltaTimeInMS)
+{
+    FLOAT fSeconds = fDeltaTimeInMS / 1000.0f;
+    if (fSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    FLOAT fForward = 0.0f;
+    FLOAT fSide = 0.0f;
+    FLOAT fVertical = 0.0f;
+
+    if (g_bKeyState['W']) { fForward += 1.0f; }
+    if (g_bKeyState['S']) { fForward -= 1.0f; }
+    if (g_bKeyState['D']) { fSide += 1.0f; }
+    if (g_bKeyState['A']) { fSide -= 1.0f; }
+    if (g_bKeyState['R'] || g_bKeyState[VK_PRIOR]) { fVertical += 1.0f; }
+    if (g_bKeyState['F'] || g_bKeyState[VK_CONTROL] || g_bKeyState[VK_NEXT]) { fVertical -= 1.0f; }
+
+    if (0.0f == fForward && 0.0f == fSide && 0.0f == fVertical)
+    {
+        return;
+    }
+
+    // 前方取视线在 XZ 平面的投影；左手系右方向 = up × forward
+    XMVECTOR vForward = XMVectorSet(sinf(g_fYaw), 0.0f, cosf(g_fYaw), 0.0f);
+    XMVECTOR vRight = XMVector3Normalize(XMVector3Cross(g_v4UpDir, vForward));
+
+    XMVECTOR vMove = XMVectorAdd(
+        XMVectorScale(vForward, fForward),
+        XMVectorScale(vRight, fSide));
+    vMove = XMVectorAdd(vMove, XMVectorScale(g_v4UpDir, fVertical));
+
+    // 斜向归一化，避免对角线方向移动更快
+    vMove = XMVector3Normalize(vMove);
+
+    g_v4EyePos = XMVectorAdd(g_v4EyePos, XMVectorScale(vMove, g_fMoveSpeed * fSeconds));
+    GRSUpdateCameraLookAt();
+}
+
+//--------------------------------------------------------------------------------------
+// 重置相机到初始位置与朝向
+//--------------------------------------------------------------------------------------
+VOID GRSResetCamera(VOID)
+{
+    g_v4EyePos = XMVectorSet(0.0f, 1.0f, -10.0f, 0.0f);
+    g_v4UpDir = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    g_fYaw = 0.0f;
+    g_fPitch = 0.0f;
+    ::SecureZeroMemory(g_bKeyState, sizeof(g_bKeyState));
+    GRSUpdateCameraLookAt();
+}
+
+
 
 int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow)
 {
@@ -4598,6 +4686,8 @@ int APIENTRY _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCm
 
                 // 平凡的世界
                 g_stWorldConstData.m_pstSceneMatrix->m_mxWorld = XMMatrixIdentity();
+                // 相机：按帧间隔连续积分键盘位移（相对当前视角）
+                GRSUpdateCameraMove(fDeltaTime);
                 g_stWorldConstData.m_pstSceneMatrix->m_mxView = XMMatrixLookAtLH(g_v4EyePos, g_v4LookAt, g_v4UpDir);
 
                 // 使用“Assets\\sky_cube.dds”时需要XMMATRIX(1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1)乘以xmView
@@ -5081,74 +5171,131 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         PostQuitMessage(0);
     }
     break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    {// 鼠标按下：开始拖拽并捕获鼠标，保证移出窗口仍能收到消息
+        ::SetCapture(hWnd);
+        g_stLastMousePos.x = (LONG)(short)LOWORD(lParam);
+        g_stLastMousePos.y = (LONG)(short)HIWORD(lParam);
+        if (WM_LBUTTONDOWN == message)
+        {
+            g_bLMouseDown = TRUE;   // 左键：旋转视角
+        }
+        else
+        {
+            g_bRMouseDown = TRUE;   // 右键：平移视角
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    {// 拖拽更新：左键旋转 yaw/pitch，右键沿屏幕右/上方向平移
+        if (!g_bLMouseDown && !g_bRMouseDown)
+        {
+            break;
+        }
+
+        LONG lMouseX = (LONG)(short)LOWORD(lParam);
+        LONG lMouseY = (LONG)(short)HIWORD(lParam);
+        FLOAT fDx = (FLOAT)(lMouseX - g_stLastMousePos.x);
+        FLOAT fDy = (FLOAT)(lMouseY - g_stLastMousePos.y);
+        g_stLastMousePos.x = lMouseX;
+        g_stLastMousePos.y = lMouseY;
+
+        if (g_bLMouseDown)
+        {
+            g_fYaw += fDx * g_fMouseTurnSpeed;
+            g_fPitch -= fDy * g_fMouseTurnSpeed;  // 鼠标下移 -> 低头
+
+            FLOAT fPitchLimit = XM_PIDIV2 - 0.05f;
+            if (g_fPitch > fPitchLimit) { g_fPitch = fPitchLimit; }
+            if (g_fPitch < -fPitchLimit) { g_fPitch = -fPitchLimit; }
+            GRSUpdateCameraLookAt();
+        }
+        else
+        {
+            XMVECTOR vForward = XMVectorSet(sinf(g_fYaw), 0.0f, cosf(g_fYaw), 0.0f);
+            XMVECTOR vRight = XMVector3Normalize(XMVector3Cross(g_v4UpDir, vForward));
+            g_v4EyePos = XMVectorSubtract(g_v4EyePos, XMVectorScale(vRight, fDx * g_fMousePanSpeed));
+            g_v4EyePos = XMVectorAdd(g_v4EyePos, XMVectorScale(g_v4UpDir, fDy * g_fMousePanSpeed));
+            GRSUpdateCameraLookAt();
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    {// 鼠标抬起：结束拖拽，两键都松开时释放捕获
+        if (WM_LBUTTONUP == message)
+        {
+            g_bLMouseDown = FALSE;
+        }
+        else
+        {
+            g_bRMouseDown = FALSE;
+        }
+        if (!g_bLMouseDown && !g_bRMouseDown)
+        {
+            ::ReleaseCapture();
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+    {// 滚轮：沿视线前后移动（Dolly）
+        FLOAT fWheel = (FLOAT)(short)HIWORD(wParam) / (FLOAT)WHEEL_DELTA;
+        FLOAT fCosPitch = cosf(g_fPitch);
+        XMVECTOR vDir = XMVectorSet(
+            fCosPitch * sinf(g_fYaw),
+            sinf(g_fPitch),
+            fCosPitch * cosf(g_fYaw),
+            0.0f);
+        g_v4EyePos = XMVectorAdd(g_v4EyePos, XMVectorScale(vDir, fWheel * g_fWheelSpeed));
+        GRSUpdateCameraLookAt();
+        return 0;
+    }
+
     case WM_KEYDOWN:
     {
-        USHORT n16KeyCode = (wParam & 0xFF);
+        USHORT n16KeyCode = (USHORT)(wParam & 0xFF);
+        if (n16KeyCode < 256)
+        {
+            g_bKeyState[n16KeyCode] = TRUE;   // 记录按下状态，供每帧连续移动使用
+        }
+
         if (VK_ESCAPE == n16KeyCode)
         {// Esc键退出
             ::DestroyWindow(hWnd);
         }
 
         if (VK_TAB == n16KeyCode)
-        {// 按Tab键 控制是否显示中间渲染结果的Texture
+        {// Tab键 控制是否显示中间渲染结果的Texture（保留原功能）
             g_bShowRTA = !!!g_bShowRTA;
         }
 
         if (VK_SPACE == n16KeyCode)
-        {// 按Space键 控制独立光源的开启与关闭
+        {// Space键 控制独立光源的开启与关闭（保留原功能）
             g_bUseLight = !!!g_bUseLight;
         }
+
+        if (VK_F2 == n16KeyCode)
+        {// F2键：重置相机（Tab/Space 已被示例功能占用）
+            GRSResetCamera();
+        }
+
+        // 方向键：旋转视角（与代码库其他示例一致）
+        FLOAT fKeyTurn = XM_PIDIV4 * 0.02f;
+        if (VK_UP == n16KeyCode) { g_fPitch += fKeyTurn; }
+        if (VK_DOWN == n16KeyCode) { g_fPitch -= fKeyTurn; }
+        if (VK_LEFT == n16KeyCode) { g_fYaw += fKeyTurn; }
+        if (VK_RIGHT == n16KeyCode) { g_fYaw -= fKeyTurn; }
+
+        FLOAT fPitchLimit = XM_PIDIV2 - 0.05f;
+        if (g_fPitch > fPitchLimit) { g_fPitch = fPitchLimit; }
+        if (g_fPitch < -fPitchLimit) { g_fPitch = -fPitchLimit; }
+        GRSUpdateCameraLookAt();
 
         if (VK_F3 == n16KeyCode)
         {// F3键
 
         }
-
-        //-------------------------------------------------------------------------------
-        // 基本摄像机位置移动操作
-        float fDelta = 1.0f;
-        XMVECTOR vDelta = { 0.0f,0.0f,fDelta,0.0f };
-        // Z-轴
-        if (VK_UP == n16KeyCode || 'w' == n16KeyCode || 'W' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorAdd(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorAdd(g_v4LookAt, vDelta);
-        }
-
-        if (VK_DOWN == n16KeyCode || 's' == n16KeyCode || 'S' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorSubtract(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorSubtract(g_v4LookAt, vDelta);
-        }
-
-        // X-轴
-        vDelta = { fDelta,0.0f,0.0f,0.0f };
-        if (VK_LEFT == n16KeyCode || 'a' == n16KeyCode || 'A' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorAdd(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorAdd(g_v4LookAt, vDelta);
-        }
-
-        if (VK_RIGHT == n16KeyCode || 'd' == n16KeyCode || 'D' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorSubtract(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorSubtract(g_v4LookAt, vDelta);
-        }
-
-        // Y-轴
-        vDelta = { 0.0f,fDelta,0.0f,0.0f };
-        if (VK_PRIOR == n16KeyCode || 'r' == n16KeyCode || 'R' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorAdd(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorAdd(g_v4LookAt, vDelta);
-        }
-
-        if (VK_NEXT == n16KeyCode || 'f' == n16KeyCode || 'F' == n16KeyCode)
-        {
-            g_v4EyePos = XMVectorSubtract(g_v4EyePos, vDelta);
-            g_v4LookAt = XMVectorSubtract(g_v4LookAt, vDelta);
-        }
-        //-------------------------------------------------------------------------------
 
         if (VK_ADD == n16KeyCode || VK_OEM_PLUS == n16KeyCode)
         {// + 键  控制显示材质球的第几层 增加
@@ -5176,6 +5323,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
     }
     break;
+    case WM_KEYUP:
+    {// 按键抬起：清除按下状态
+        USHORT n16KeyCode = (USHORT)(wParam & 0xFF);
+        if (n16KeyCode < 256)
+        {
+            g_bKeyState[n16KeyCode] = FALSE;
+        }
+        return 0;
+    }
+
     case WM_SIZE:
     {
         ::GetClientRect(hWnd, &g_stD3DDevices.m_rtWndClient);

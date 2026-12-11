@@ -30,6 +30,6 @@ float4 PSMain(PSInput input) : SV_TARGET
 	//return input.m_v4Color;
 
 	// 采样阴影缓冲，并将其显示出来
-	float d = g_texture.Sample(g_sampler, input.m_v2UV);
+	float d = g_texture.Sample(g_sampler, input.m_v2UV).r;
 	return float4(d, d, d, 1.0f);
 }
